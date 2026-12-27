@@ -1377,6 +1377,38 @@ input[type="range"] {
   backdrop-filter: none !important;
 }
 
+/* Genie minimize (window-manager runGenie): static copies of the window, one per horizontal band. */
+.genie-layer {
+  position: absolute;
+  pointer-events: none;
+}
+.genie-strip {
+  position: absolute;
+  inset: 0 0 auto;
+  overflow: clip;
+  contain: strict;
+  transform-origin: 0 0;
+  will-change: transform;
+}
+.genie-strip > * {
+  box-shadow: none !important;
+}
+.genie-strip,
+.genie-strip * {
+  transition: none !important;
+}
+.genie-strip * {
+  animation: none !important;
+  will-change: auto !important;
+  backdrop-filter: none !important;
+}
+.genie-source .reveal,
+.genie-strip .reveal {
+  transition: none !important;
+  opacity: 1 !important;
+  transform: none !important;
+}
+
 /* Same tint as the resting window (glass-window), just denser while the blur is off. */
 .win-anim.glass {
   --glass-alpha: 0.88;

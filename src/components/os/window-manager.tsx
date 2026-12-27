@@ -286,103 +286,11 @@ export function pinFrame(e: { currentTarget: HTMLElement }) {
 }
 
 const clamp01 = (v: number) => Math.min(1, Math.max(0, v));
-const easeInOut = (t: number) => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2);
-const easeIn = (t: number) => t * t * t;
 const lerp = (a: number, b: number, t: number) => a + (b - a) * t;
-
-/**
- * macOS-style genie toward the dock icon. The window is drawn into a funnel:
- * first its bottom edge pinches toward the icon while the sides bend into an
- * S-curve, then the whole body is pulled down through the neck. Everything is
- * transform + clip-path on one element (no backdrop blur while it runs), so it
- * stays on a cheap paint path.
- */
-function genieKeyframes(w: number, h: number, tx: number, ty: number, neck: number): Keyframe[] {
-  const STEPS = 36;
-  const ROWS = 14;
-  const frames: Keyframe[] = [];
-  const left = tx - neck / 2;
-  const right = tx + neck / 2;
-  for (let i = 0; i <= STEPS; i++) {
-    const p = i / STEPS;
-    const pinch = easeInOut(clamp01(p / 0.5));
-    const pull = easeIn(clamp01((p - 0.28) / 0.72));
-    const stretch = easeInOut(clamp01(p / 0.42));
-    const top = lerp(0, ty, pull);
-    const bottom = Math.max(top + 1, lerp(h, ty, stretch));
-    const sy = (bottom - top) / h;
-
-    const tip = easeInOut(clamp01((p - 0.58) / 0.42));
-    const tipNeck = lerp(neck, Math.max(8, neck * 0.18), tip);
-    const tipLeft = tx - tipNeck / 2;
-    const tipRight = tx + tipNeck / 2;
-    const lTop = lerp(0, left, pull);
-    const rTop = lerp(w, right, pull);
-    const lBottom = lerp(0, tipLeft, pinch);
-    const rBottom = lerp(w, tipRight, pinch);
-    // A rounded cap replaces the old horizontal bottom edge. Near the end the
-    // neck also narrows, so the window flows into the dock icon instead of
-    // finishing as a square-ended funnel.
-    const cap = Math.min(24, tipNeck * 0.42) * pinch;
-    const sideBottom = h - cap;
-    const leftSide: string[] = [];
-    const rightSide: string[] = [];
-    for (let r = 0; r <= ROWS; r++) {
-      const s = r / ROWS;
-      const bend = s * s * (3 - 2 * s);
-      const y = (s * sideBottom).toFixed(1);
-      leftSide.push(`${lerp(lTop, lBottom, bend).toFixed(1)}px ${y}px`);
-      rightSide.unshift(`${lerp(rTop, rBottom, bend).toFixed(1)}px ${y}px`);
-    }
-    const capPoints = Array.from({ length: 9 }, (_, index) => {
-      const s = index / 8;
-      const x = lerp(lBottom, rBottom, s);
-      const y = sideBottom + Math.sin(Math.PI * s) * cap;
-      return `${x.toFixed(1)}px ${y.toFixed(1)}px`;
-    });
-    frames.push({
-      offset: p,
-      transform: `translateY(${top.toFixed(2)}px) scaleY(${sy.toFixed(4)})`,
-      clipPath: `polygon(${[...leftSide, ...capPoints.slice(1, -1), ...rightSide].join(", ")})`,
-      opacity: p > 0.82 ? 1 - (p - 0.82) / 0.18 : 1,
-    });
-  }
-  return frames;
-}
 
 /** Stage zoom times the window's own (tablet) zoom: viewport px per window px. */
 function windowScale(el: HTMLElement) {
   return deskScale() * (parseFloat(getComputedStyle(el).zoom) || 1);
-}
-
-function runGenie(el: HTMLElement, id: AppId, direction: "in" | "out") {
-  if (reduceMotion()) return Promise.resolve();
-  const target = dockTarget(id);
-  const box = el.getBoundingClientRect();
-  const zoom = windowScale(el);
-  const w = el.offsetWidth;
-  const h = el.offsetHeight;
-  const tx = target ? (target.x - box.left) / zoom : w / 2;
-  const ty = target ? (target.y - box.top) / zoom : h + 160;
-  const neck = target ? target.w / zoom : 56;
-  el.classList.add("win-anim");
-  el.style.transformOrigin = "0 0";
-  const animation = el.animate(genieKeyframes(w, h, tx, ty, neck), {
-    duration: direction === "out" ? 620 : 560,
-    easing: "linear",
-    direction: direction === "out" ? "normal" : "reverse",
-    fill: "both",
-  });
-  return animation.finished.then(
-    () => {
-      if (direction === "in") {
-        animation.cancel();
-        el.style.transformOrigin = "";
-        el.classList.remove("win-anim");
-      }
-    },
-    () => undefined,
-  );
 }
 
 /** First open: the window zooms up from slightly smaller, as macOS opens windows. */
@@ -583,14 +491,216 @@ function releaseGlass(el: HTMLElement | null, fade = true) {
   else clear();
 }
 
-/** Genie frames for a snapshot in viewport px, from its box toward the dock icon. */
-function genieFor(box: DOMRect, target: { x: number; y: number; w: number } | null) {
-  const tx = target ? target.x - box.left : box.width / 2;
-  const ty = target ? target.y - box.top : box.height + 160;
-  return genieKeyframes(box.width, box.height, tx, ty, target ? target.w : 56).map((frame) => ({
-    ...frame,
-    transformOrigin: "0 0",
-  }));
+/*
+ * Genie (macOS minimize). The funnel is fixed in space, from the window's top edge down to the dock
+ * icon. First the bottom of the window is drawn down into the icon while its sides bend onto the funnel;
+ * then the whole window slides through it, every row taking the funnel's width at the height it has
+ * reached and vanishing into the icon. The window is drawn as thin horizontal bands, each a static copy
+ * of just what shows in it, mapped onto the funnel by a per-frame matrix. The real window hides meanwhile.
+ */
+const GENIE_BANDS = 36;
+const GENIE_MS = { out: 600, in: 540 };
+
+const smooth = (t: number) => t * t * (3 - 2 * t);
+const easeSine = (t: number) => (1 - Math.cos(Math.PI * t)) / 2;
+
+/** Geometry at progress p: where a source row lands, and the left / right edge at a landed height. */
+function genieShape(w: number, h: number, tx: number, ty: number, neck: number, p: number) {
+  const form = easeSine(clamp01(p / 0.42));
+  const slide = lerp(0, ty, easeSine(clamp01((p - 0.2) / 0.8)));
+  const gap = (ty - h) * form;
+  const floor = Math.max(ty, h + gap); // a window reaching past the icon starts at its own bottom edge
+  const side = (from: number, to: number) => (y: number) => lerp(from, lerp(from, to, smooth(clamp01(y / ty))), form);
+  return {
+    // Rows low in the window stretch the most; a window reaching past the icon is squeezed evenly instead.
+    row: (y: number) => Math.min(floor, y + gap * (gap > 0 ? (y / h) ** 2 : y / h) + slide),
+    left: side(0, tx - neck / 2),
+    right: side(w, tx + neck / 2),
+  };
+}
+
+/**
+ * matrix3d taking a w × bh box onto the trapezoid with horizontal edges (l0..r0 at y0, l1..r1 at y1).
+ * Projective, so the slanted sides stay straight and neighbouring bands meet edge to edge.
+ */
+function bandMatrix(w: number, bh: number, y0: number, l0: number, r0: number, y1: number, l1: number, r1: number) {
+  const k = (r0 - l0) / Math.max(1e-3, r1 - l1); // homogeneous weight of the bottom edge
+  const m = [(r0 - l0) / w, 0, 0, 0, (l1 * k - l0) / bh, (y1 * k - y0) / bh, 0, (k - 1) / bh, 0, 0, 1, 0, l0, y0, 0, 1];
+  return `matrix3d(${m.map((v) => +v.toFixed(8)).join(",")})`;
+}
+
+type GenieBox = { top: number; bottom: number; w: string; h: string; keep: boolean };
+
+/** Vertical extent of every element (descendants included), so a band can leave out what it never shows. */
+function measureTree(root: HTMLElement) {
+  const boxes = new Map<Element, GenieBox>();
+  const visit = (el: Element): GenieBox => {
+    const rect = el.getBoundingClientRect();
+    const cs = getComputedStyle(el);
+    const empty = !rect.width && !rect.height;
+    const box: GenieBox = {
+      top: empty ? Infinity : rect.top,
+      bottom: empty ? -Infinity : rect.bottom,
+      w: cs.width,
+      h: cs.height,
+      // Inline and table boxes take their size from their content, so they are always copied whole.
+      keep: !(el instanceof HTMLElement) || /^(inline$|contents|table|none)/.test(cs.display),
+    };
+    if (el instanceof HTMLElement) {
+      for (const child of el.children) {
+        const c = visit(child);
+        box.top = Math.min(box.top, c.top);
+        box.bottom = Math.max(box.bottom, c.bottom);
+      }
+    }
+    boxes.set(el, box);
+    return box;
+  };
+  visit(root);
+  return boxes;
+}
+
+/** The look of everything mid-animation right now (a cover slideshow, say), since a copy would start over. */
+function animatedLook(root: HTMLElement) {
+  const looks = new Map<Element, Partial<CSSStyleDeclaration>>();
+  for (const animation of root.getAnimations({ subtree: true })) {
+    const effect = animation.effect;
+    if (!(effect instanceof KeyframeEffect) || !effect.target || effect.pseudoElement || looks.has(effect.target)) continue;
+    const { opacity, transform, translate, scale, rotate, clipPath, filter, visibility } = getComputedStyle(effect.target);
+    looks.set(effect.target, { opacity, transform, translate, scale, rotate, clipPath, filter, ...(visibility === "hidden" && root.style.visibility !== "hidden" ? { visibility } : null) });
+  }
+  return looks;
+}
+
+/** The frame a video is showing, as a canvas (its poster while nothing has loaded): a copied video would restart. */
+function stillOf(video: HTMLVideoElement) {
+  const ready = video.readyState >= 2 && video.videoWidth > 0;
+  const still = document.createElement(ready ? "canvas" : "img");
+  still.className = video.className;
+  still.style.cssText = video.style.cssText;
+  if (still instanceof HTMLCanvasElement) {
+    const scale = Math.min(1, (video.clientWidth * window.devicePixelRatio) / video.videoWidth || 1);
+    still.width = Math.round(video.videoWidth * scale);
+    still.height = Math.round(video.videoHeight * scale);
+    still.getContext("2d")?.drawImage(video, 0, 0, still.width, still.height);
+  } else if (video.poster) still.src = video.poster;
+  return still as HTMLElement;
+}
+
+/** Copy of the window for one band. Blocks outside it become empty boxes of the same size. */
+function copyBand(root: HTMLElement, boxes: Map<Element, GenieBox>, looks: ReturnType<typeof animatedLook>, top: number, bottom: number) {
+  const after: (() => void)[] = [];
+  const copy = (src: Node): Node => {
+    if (!(src instanceof HTMLElement)) return src.cloneNode(true);
+    const out = src instanceof HTMLVideoElement ? stillOf(src) : (src.cloneNode(false) as HTMLElement);
+    out.removeAttribute("id");
+    const box = boxes.get(src);
+    if (src !== root && box && !box.keep && (box.bottom < top - 4 || box.top > bottom + 4)) {
+      for (const name of ["src", "srcset", "poster", "data"]) out.removeAttribute(name);
+      Object.assign(out.style, { width: box.w, height: box.h, minWidth: "0", minHeight: "0", flex: "none", visibility: "hidden" });
+      return out;
+    }
+    Object.assign(out.style, looks.get(src));
+    if (src instanceof HTMLImageElement) (out as HTMLImageElement).loading = "eager";
+    if (!(src instanceof HTMLVideoElement)) for (const child of src.childNodes) out.appendChild(copy(child));
+    if (src instanceof HTMLInputElement || src instanceof HTMLTextAreaElement) (out as HTMLInputElement).value = src.value;
+    if (src.scrollTop || src.scrollLeft) after.push(() => out.scrollTo({ top: src.scrollTop, left: src.scrollLeft, behavior: "instant" }));
+    if (src instanceof HTMLCanvasElement && src.width && src.height) (out as HTMLCanvasElement).getContext("2d")?.drawImage(src, 0, 0);
+    return out;
+  };
+  return { node: copy(root) as HTMLElement, after };
+}
+
+const nextFrame = () => new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+
+async function runGenie(el: HTMLElement, id: AppId, direction: "in" | "out") {
+  if (reduceMotion()) return;
+  if (direction === "in") {
+    // A remounted window needs a moment to settle (fit zoom, first effects) before it is copied.
+    el.style.visibility = "hidden";
+    await nextFrame();
+    await nextFrame();
+  }
+  const w = el.offsetWidth;
+  const h = el.offsetHeight;
+  if (!el.isConnected || !el.parentElement || !w || !h) {
+    el.style.visibility = "";
+    return;
+  }
+  const target = dockTarget(id);
+  const box = el.getBoundingClientRect();
+  const zoom = windowScale(el);
+  const tx = target ? (target.x - box.left) / zoom : w / 2;
+  const ty = Math.max(40, target ? (target.y - box.top) / zoom : h + 160);
+  const neck = (target ? target.w / zoom : 56) * 0.8;
+
+  fakeGlass(el);
+  const layer = document.createElement("div");
+  layer.setAttribute("aria-hidden", "true");
+  layer.inert = true;
+  layer.className = "genie-layer";
+  Object.assign(layer.style, { left: el.style.left, top: el.style.top, width: `${w}px`, height: `${h}px`, zIndex: el.style.zIndex, zoom: el.style.zoom });
+
+  // Blocks still waiting to scroll in are measured (and copied) where they end up.
+  el.classList.add("genie-source");
+  if (direction === "in") {
+    for (const animation of el.getAnimations({ subtree: true })) {
+      if (animation.effect?.getComputedTiming().endTime !== Infinity) animation.finish();
+    }
+  }
+  const boxes = measureTree(el);
+  const looks = animatedLook(el);
+  // Whole-pixel bands that run a little under the next one, so no seam shows between them.
+  const bh = Math.ceil(h / GENIE_BANDS);
+  const tall = bh + 2;
+  const after: (() => void)[] = [];
+  const strips = Array.from({ length: Math.ceil(h / bh) }, (_, i) => {
+    const y = i * bh;
+    const strip = document.createElement("div");
+    strip.className = "genie-strip";
+    strip.style.height = `${tall}px`;
+    // Just under 1: the band is flattened before it is bent, so its layers never fringe along the cut.
+    strip.style.opacity = "0.9999";
+    const band = copyBand(el, boxes, looks, box.top + y * zoom, box.top + (y + tall) * zoom);
+    band.node.dataset.window = "genie";
+    Object.assign(band.node.style, { left: "0", top: `${-y}px`, width: `${w}px`, height: `${h}px`, zoom: "1", visibility: "visible" });
+    after.push(...band.after);
+    strip.appendChild(band.node);
+    layer.appendChild(strip);
+    return strip;
+  });
+
+  const paint = (p: number) => {
+    const g = genieShape(w, h, tx, ty, neck, p);
+    strips.forEach((strip, i) => {
+      const y0 = g.row(i * bh);
+      const y1 = g.row(i * bh + tall);
+      const gone = y1 - y0 < 0.05;
+      strip.style.display = gone ? "none" : "";
+      if (!gone) strip.style.transform = bandMatrix(w, tall, y0, g.left(y0), g.right(y0), y1, g.left(y1), g.right(y1));
+    });
+  };
+  el.parentElement.insertBefore(layer, el.nextSibling);
+  after.forEach((run) => run());
+  paint(direction === "out" ? 0 : 1);
+  el.style.visibility = "hidden";
+
+  // The clock starts once the copies are on screen, and a slow frame delays the motion rather than skipping it.
+  const release = holdMotion();
+  await nextFrame();
+  let last = await new Promise<number>((resolve) => requestAnimationFrame(resolve));
+  for (let elapsed = 0; elapsed < GENIE_MS[direction]; ) {
+    const now = await new Promise<number>((resolve) => requestAnimationFrame(resolve));
+    elapsed += Math.min(34, now - last);
+    last = now;
+    const p = clamp01(elapsed / GENIE_MS[direction]);
+    paint(direction === "out" ? p : 1 - p);
+  }
+  release();
+  if (direction === "in") el.style.visibility = "";
+  el.classList.remove("genie-source");
+  layer.remove();
+  releaseGlass(el, false);
 }
 
 const OPEN_FRAMES: Keyframe[] = [
@@ -637,6 +747,7 @@ export function WindowShell({
   const busy = useRef(false);
   const opened = useRef(false);
   const closeRef = useRef(api.close);
+  const restoredRef = useRef(() => api.setLeaving(false));
   const flipFrom = useRef<DOMRect | null>(null);
 
   // Tablet: the frame is in stage px and the content is zoomed by k. CSS zoom also
@@ -654,14 +765,24 @@ export function WindowShell({
 
   useLayoutEffect(() => {
     const el = ref.current;
+    if (state.minimized) wasMinimized.current = true;
     if (!el || state.minimized || state.exiting || state.staged) return;
     const restoring = wasMinimized.current;
     wasMinimized.current = false;
     const first = !opened.current;
     opened.current = true;
+    if (restoring) {
+      // The dock stays up (leaving) until the window has poured out of its icon.
+      busy.current = true;
+      void runGenie(el, state.id, "in").finally(() => {
+        busy.current = false;
+        el.style.visibility = "";
+        restoredRef.current();
+      });
+      return;
+    }
     if (canViewTransition()) return; // useWindowManager().open animated the snapshot
-    if (restoring) void runGenie(el, state.id, "in");
-    else if (first) runOpen(el);
+    if (first) runOpen(el);
   }, [state.minimized, state.exiting, state.staged, state.id]);
 
   // FLIP: the window jumps to its new frame at once, then a transform carries it
@@ -693,6 +814,7 @@ export function WindowShell({
 
   useEffect(() => {
     closeRef.current = api.close;
+    restoredRef.current = () => api.setLeaving(false);
   });
 
   useEffect(() => {
@@ -736,27 +858,11 @@ export function WindowShell({
     if (busy.current || !el) return;
     busy.current = true;
     wasMinimized.current = true;
-    if (canViewTransition()) {
-      // Snapshot the window, drop it from the DOM, and pour the bitmap into the dock.
-      const box = el.getBoundingClientRect();
-      const target = dockTarget(state.id);
-      fakeGlass(el);
-      nameWindow(el, state.id, "win-pop");
-      const transition = startViewTransition(() => flushSync(() => api.minimize()));
-      transition.ready
-        .then(() => animateSnapshot(state.id, "old", genieFor(box, target), { duration: 600, easing: "linear" }))
-        .catch(() => undefined);
-      transition.finished.finally(() => {
-        unnameWindow(state.id);
-        releaseGlass(el, false);
-        busy.current = false;
-      });
-      return;
-    }
     api.setLeaving(true);
-    void runGenie(el, state.id, "out").then(() => {
+    void runGenie(el, state.id, "out").finally(() => {
       busy.current = false;
-      api.minimize();
+      flushSync(() => api.minimize());
+      el.style.visibility = "";
     });
   };
 
@@ -859,7 +965,7 @@ export function useWindowManager() {
       setStaged((current) => (current === id ? null : current));
       setWindows((list) => {
         const existing = list.find((w) => w.id === id);
-        if (existing) return [...list.filter((w) => w.id !== id), { ...existing, minimized: false, leaving: false }];
+        if (existing) return [...list.filter((w) => w.id !== id), { ...existing, minimized: false, leaving: existing.minimized }];
         const geo = defaultGeometry(id, currentLayout());
         if (!geo) return list;
         return [...list, { id, geo, minimized: false, maximized: OPENS_MAXIMIZED.includes(id) }];
@@ -867,12 +973,11 @@ export function useWindowManager() {
     };
     const existing = latest.current.find((w) => w.id === id);
     const kind = !existing ? (DEFAULT_GEOMETRY[id] ? "open" : null) : existing.minimized ? "restore" : null;
-    if (!kind || !canViewTransition()) {
+    if (!kind || kind === "restore" || !canViewTransition()) {
       apply();
       return;
     }
-    // Restore reverses the genie out of the dock icon; a first open zooms the snapshot up.
-    const target = kind === "restore" ? dockTarget(id) : null;
+    // A first open zooms the snapshot up (restore plays the genie on the live window instead).
     let box: DOMRect | null = null;
     const transition = startViewTransition(() => {
       flushSync(apply);
@@ -885,11 +990,7 @@ export function useWindowManager() {
     transition.ready
       .then(() => {
         if (!box) return;
-        if (kind === "restore") {
-          animateSnapshot(id, "new", genieFor(box, target), { duration: 540, easing: "linear", direction: "reverse" });
-        } else {
-          animateSnapshot(id, "new", OPEN_FRAMES, { duration: 360, easing: EASE_OUT });
-        }
+        animateSnapshot(id, "new", OPEN_FRAMES, { duration: 360, easing: EASE_OUT });
       })
       .catch(() => undefined);
     transition.finished.finally(() => {
